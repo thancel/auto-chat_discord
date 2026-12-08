@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Auto Chat Discord
 // @namespace    http://tampermonkey.net/
-// @version      2.0
+// @version      2.1
 // @author       @thancel (https://github.com/thancel)
-// @description  Automated Discord Web message scheduler with draggable macOS-style UI, sequential multi-task queue, live countdown, and persistent settings
+// @description  Automated Discord Web message scheduler with draggable macOS-style UI, sequential multi-task queue, Loop/Pause/Skip, Channel Lock, and persistent settings
 // @match        https://discord.com/channels/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -33,6 +33,7 @@
             name: typeof overrides.name === 'string' && overrides.name.trim()
                 ? overrides.name.trim()
                 : `Task ${index + 1}`,
+            enabled: overrides.enabled !== false,
             messagesText: typeof overrides.messagesText === 'string' ? overrides.messagesText : '',
             multiMode: ['sequence', 'batch', 'random'].includes(rawMode) ? rawMode : 'sequence',
             batchGapSec: Number.isFinite(rawBatchGap) && rawBatchGap >= 0.5 ? rawBatchGap : 1.5,
@@ -44,16 +45,24 @@
         };
     }
 
-    function normalizeTasks(rawTasks) {
-        const list = Array.isArray(rawTasks) && rawTasks.length > 0
-            ? rawTasks
-            : [createTask({ name: 'Task 1', repeatMode: 'endless' }, 0)];
+    function getLastEligibleEndlessIndex(tasks, loopQueue) {
+        if (loopQueue) return -1;
+        for (let i = tasks.length - 1; i >= 0; i--) {
+            if (tasks[i] && tasks[i].enabled !== false) return i;
+        }
+        return tasks.length - 1;
+    }
 
+    function normalizeTasks(rawTasks, loopQueue = false) {
+        const list = Array.isArray(rawTasks) && rawTasks.length > 0
+            ? rawTasks.map((item, idx) => createTask(item || {}, idx))
+            : [createTask({ name: 'Task 1', repeatMode: loopQueue ? 'duration' : 'endless' }, 0)];
+
+        const lastEligibleIndex = getLastEligibleEndlessIndex(list, loopQueue);
         const convertedNames = [];
-        const normalized = list.map((item, idx) => {
-            const task = createTask(item || {}, idx);
-            const isLast = idx === list.length - 1;
-            if (!isLast && task.repeatMode === 'endless') {
+
+        const normalized = list.map((task, idx) => {
+            if (idx !== lastEligibleIndex && task.repeatMode === 'endless') {
                 task.repeatMode = 'duration';
                 if (!Number.isFinite(task.repeatDurationMin) || task.repeatDurationMin <= 0) {
                     task.repeatDurationMin = 5;
@@ -89,18 +98,25 @@
 
     function loadState() {
         const defaultUi = { viewMode: 'full', x: null, y: null };
+        const defaultOptions = { loopQueue: false, channelLock: true };
+
         try {
             const rawV3 = safeGetValue(STORAGE_KEY, null);
             if (rawV3) {
                 const parsed = typeof rawV3 === 'string' ? JSON.parse(rawV3) : rawV3;
-                const { tasks } = normalizeTasks(parsed && parsed.tasks);
+                const optRaw = (parsed && parsed.options) || {};
+                const options = {
+                    loopQueue: Boolean(optRaw.loopQueue),
+                    channelLock: optRaw.channelLock !== false
+                };
+                const { tasks } = normalizeTasks(parsed && parsed.tasks, options.loopQueue);
                 const uiRaw = (parsed && parsed.ui) || {};
                 const ui = {
                     viewMode: ['full', 'minimized', 'hidden'].includes(uiRaw.viewMode) ? uiRaw.viewMode : 'full',
                     x: typeof uiRaw.x === 'number' && Number.isFinite(uiRaw.x) ? uiRaw.x : null,
                     y: typeof uiRaw.y === 'number' && Number.isFinite(uiRaw.y) ? uiRaw.y : null
                 };
-                return { tasks, ui };
+                return { tasks, ui, options };
             }
 
             const rawV2 = safeGetValue(LEGACY_STORAGE_KEY, null);
@@ -110,8 +126,8 @@
                     if (!legacy.messagesText && legacy.message) {
                         legacy.messagesText = legacy.message;
                     }
-                    const migratedTask = createTask({ ...legacy, name: 'Task 1' }, 0);
-                    return { tasks: [migratedTask], ui: defaultUi };
+                    const migratedTask = createTask({ ...legacy, name: 'Task 1', enabled: true }, 0);
+                    return { tasks: [migratedTask], ui: defaultUi, options: defaultOptions };
                 }
             }
         } catch (err) {
@@ -119,13 +135,14 @@
         }
 
         return {
-            tasks: [createTask({ name: 'Task 1', repeatMode: 'endless' }, 0)],
-            ui: defaultUi
+            tasks: [createTask({ name: 'Task 1', repeatMode: 'endless', enabled: true }, 0)],
+            ui: defaultUi,
+            options: defaultOptions
         };
     }
 
     function saveState() {
-        const { tasks } = normalizeTasks(state.tasks);
+        const { tasks } = normalizeTasks(state.tasks, state.options.loopQueue);
         state.tasks = tasks;
         safeSetValue(STORAGE_KEY, JSON.stringify(state));
     }
@@ -135,20 +152,79 @@
 
     // === RUNTIME EXECUTION STATE ===
     let isRunning = false;
+    let isPaused = false;
     let runToken = 0;
     let taskToken = 0;
     let activeTaskIndex = -1;
+    let loopCycle = 1;
     let completedTaskIndices = new Set();
+
     let timerId = null;
     let countdownId = null;
     let endTimerId = null;
     let transitionTimerId = null;
+    let channelWatchId = null;
+
     let nextSendTime = 0;
     let sentCount = 0;
     let seqIndex = 0;
     let endTime = 0;
+    let waitingForNextSend = false;
+    let waitingForDurationEnd = false;
+    let inTransition = false;
+    let pendingTransitionNextIndex = -1;
+    let pendingTransitionWillLoop = false;
+
+    let pausedRemainingDelayMs = 0;
+    let pausedRemainingDurMs = 0;
+    let pausedInTransition = false;
+    let pausedWasWaitingForEnd = false;
+    let lockedChannelPath = '';
+    let lockedChannelLabel = '';
+
     let statusOverride = '';
     let lastRunResult = 'idle'; // 'idle' | 'running' | 'completed'
+
+    function getEnabledTaskIndices() {
+        const indices = [];
+        for (let i = 0; i < state.tasks.length; i++) {
+            if (state.tasks[i].enabled !== false) indices.push(i);
+        }
+        return indices;
+    }
+
+    function findNextEnabledIndex(afterIndex) {
+        for (let i = afterIndex + 1; i < state.tasks.length; i++) {
+            if (state.tasks[i].enabled !== false) return i;
+        }
+        return -1;
+    }
+
+    function canSkipTask() {
+        if (!isRunning || isPaused || activeTaskIndex < 0) return false;
+        if (findNextEnabledIndex(activeTaskIndex) !== -1) return true;
+        return state.options.loopQueue && getEnabledTaskIndices().length > 0;
+    }
+
+    function getCurrentChannelLabel() {
+        const h1 = document.querySelector('main h1, header h1, [class*="title"] h1');
+        if (h1 && h1.textContent && h1.textContent.trim()) {
+            const txt = h1.textContent.trim();
+            return txt.startsWith('#') ? txt : `#${txt}`;
+        }
+        const parts = location.pathname.split('/').filter(Boolean);
+        const tail = parts[parts.length - 1] || 'channel';
+        return `#${tail}`;
+    }
+
+    function checkChannelLock() {
+        if (!isRunning || isPaused) return true;
+        if (!state.options.channelLock) return true;
+        if (!lockedChannelPath || location.pathname === lockedChannelPath) return true;
+
+        pauseRun('channel_switched');
+        return false;
+    }
 
     function getMessageList(task) {
         return String((task && task.messagesText) || '')
@@ -179,7 +255,11 @@
 
     function sendSingleMessage(msg, token, tToken) {
         return new Promise((resolve) => {
-            if (!isRunning || token !== runToken || tToken !== taskToken) {
+            if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) {
+                resolve(false);
+                return;
+            }
+            if (!checkChannelLock()) {
                 resolve(false);
                 return;
             }
@@ -194,7 +274,11 @@
             placeCursorInside(inputBox);
 
             setTimeout(() => {
-                if (!isRunning || token !== runToken || tToken !== taskToken) {
+                if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) {
+                    resolve(false);
+                    return;
+                }
+                if (!checkChannelLock()) {
                     resolve(false);
                     return;
                 }
@@ -221,7 +305,11 @@
                 }
 
                 setTimeout(() => {
-                    if (!isRunning || token !== runToken || tToken !== taskToken) {
+                    if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) {
+                        resolve(false);
+                        return;
+                    }
+                    if (!checkChannelLock()) {
                         resolve(false);
                         return;
                     }
@@ -256,22 +344,25 @@
         if (task.multiMode === 'batch') {
             const gapMs = Math.max(500, Number(task.batchGapSec) * 1000);
             for (let i = 0; i < list.length; i++) {
-                if (!isRunning || token !== runToken || tToken !== taskToken) return false;
-                await sendSingleMessage(list[i], token, tToken);
-                if (i < list.length - 1 && isRunning && token === runToken && tToken === taskToken) {
+                if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) return false;
+                const sent = await sendSingleMessage(list[i], token, tToken);
+                if (!sent) return false;
+                if (i < list.length - 1 && isRunning && !isPaused && token === runToken && tToken === taskToken) {
                     await sleep(gapMs);
                 }
             }
         } else if (task.multiMode === 'random') {
             const msg = list[Math.floor(Math.random() * list.length)];
-            await sendSingleMessage(msg, token, tToken);
+            const sent = await sendSingleMessage(msg, token, tToken);
+            if (!sent) return false;
         } else {
             const msg = list[seqIndex % list.length];
             seqIndex = (seqIndex + 1) % list.length;
-            await sendSingleMessage(msg, token, tToken);
+            const sent = await sendSingleMessage(msg, token, tToken);
+            if (!sent) return false;
         }
 
-        return isRunning && token === runToken && tToken === taskToken;
+        return isRunning && !isPaused && token === runToken && tToken === taskToken;
     }
 
     function formatMMSS(ms) {
@@ -281,7 +372,7 @@
         return `${m}:${s}`;
     }
 
-    function clearAllTimers() {
+    function clearRunTimers() {
         clearTimeout(timerId);
         clearTimeout(endTimerId);
         clearTimeout(transitionTimerId);
@@ -292,52 +383,231 @@
         countdownId = null;
     }
 
+    function stopChannelWatch() {
+        clearInterval(channelWatchId);
+        channelWatchId = null;
+    }
+
+    function startChannelWatch() {
+        stopChannelWatch();
+        channelWatchId = setInterval(checkChannelLock, 500);
+    }
+
     function stopRun(result = 'idle') {
         isRunning = false;
+        isPaused = false;
         runToken++;
         taskToken++;
-        clearAllTimers();
+        clearRunTimers();
+        stopChannelWatch();
+
+        waitingForNextSend = false;
+        waitingForDurationEnd = false;
+        inTransition = false;
+        pausedInTransition = false;
+        pausedWasWaitingForEnd = false;
+        pausedRemainingDelayMs = 0;
+        pausedRemainingDurMs = 0;
+        pendingTransitionNextIndex = -1;
+        pendingTransitionWillLoop = false;
+        lockedChannelPath = '';
+        lockedChannelLabel = '';
         statusOverride = '';
         lastRunResult = result;
+
         if (result !== 'completed') {
             activeTaskIndex = -1;
             completedTaskIndices.clear();
         } else {
             activeTaskIndex = -1;
         }
+
         updateRuntimeUI();
         renderTaskList();
         syncEditorLockState();
         if (result === 'completed') {
-            showNotice(`All ${state.tasks.length} task${state.tasks.length > 1 ? 's' : ''} completed.`, 'success');
+            const enabledCount = getEnabledTaskIndices().length;
+            showNotice(`All ${enabledCount} enabled task${enabledCount > 1 ? 's' : ''} completed.`, 'success');
         }
     }
 
-    function finishCurrentTask(token, tToken) {
-        if (!isRunning || token !== runToken || tToken !== taskToken) return;
+    function pauseRun(reason = 'manual') {
+        if (!isRunning || isPaused) return;
+        isPaused = true;
+        taskToken++;
+        clearRunTimers();
+
+        const task = state.tasks[activeTaskIndex];
+        pausedInTransition = inTransition;
+        pausedWasWaitingForEnd = waitingForDurationEnd;
+        pausedRemainingDelayMs = waitingForNextSend ? Math.max(0, nextSendTime - Date.now()) : 0;
+        pausedRemainingDurMs = (task && task.repeatMode === 'duration' && endTime > 0)
+            ? Math.max(0, endTime - Date.now())
+            : 0;
+
+        waitingForNextSend = false;
+        waitingForDurationEnd = false;
+        inTransition = false;
+        statusOverride = '';
+
+        updateRuntimeUI();
+        renderTaskList();
+        syncEditorLockState();
+
+        if (reason === 'channel_switched') {
+            if (state.ui.viewMode === 'hidden') {
+                // Keep launcher visible with amber indicator; show notice in full view
+            }
+            showNotice(`Channel changed! Paused (locked to ${lockedChannelLabel}). Return there and click Resume, or turn off Channel Lock.`, 'error');
+        } else {
+            showNotice('Paused. Click Resume to continue from current progress.', 'info');
+        }
+    }
+
+    function resumeRun() {
+        if (!isRunning || !isPaused) return;
+
+        if (state.options.channelLock && lockedChannelPath && location.pathname !== lockedChannelPath) {
+            showNotice(`Still on a different channel. Return to ${lockedChannelLabel} to resume, or turn off Channel Lock.`, 'error');
+            return;
+        }
+
+        if (!state.options.channelLock) {
+            lockedChannelPath = location.pathname;
+            lockedChannelLabel = getCurrentChannelLabel();
+        }
+
+        hideNotice();
+        isPaused = false;
+        const token = runToken;
+        taskToken++;
+        const tToken = taskToken;
+
+        updateRuntimeUI();
+        renderTaskList();
+        syncEditorLockState();
+
+        if (pausedInTransition && pendingTransitionNextIndex >= 0) {
+            const nextIndex = pendingTransitionNextIndex;
+            const willLoop = pendingTransitionWillLoop;
+            const nextTask = state.tasks[nextIndex];
+            pausedInTransition = false;
+            inTransition = true;
+            statusOverride = willLoop
+                ? `Loop #${loopCycle}: ${nextTask ? nextTask.name : 'Task'}...`
+                : `Next: ${nextTask ? nextTask.name : 'Task'}...`;
+            updateRuntimeUI();
+
+            transitionTimerId = setTimeout(() => {
+                if (!isRunning || isPaused || token !== runToken) return;
+                inTransition = false;
+                pendingTransitionNextIndex = -1;
+                pendingTransitionWillLoop = false;
+                startTaskAt(nextIndex, token);
+            }, 500);
+            return;
+        }
+
+        const task = state.tasks[activeTaskIndex];
+        if (!task) {
+            stopRun('completed');
+            return;
+        }
+
+        if (task.repeatMode === 'duration') {
+            if (pausedRemainingDurMs <= 0) {
+                finishCurrentTask(token, tToken);
+                return;
+            }
+            endTime = Date.now() + pausedRemainingDurMs;
+            endTimerId = setTimeout(() => {
+                finishCurrentTask(token, tToken);
+            }, pausedRemainingDurMs);
+        }
+
+        if (pausedWasWaitingForEnd && task.repeatMode === 'duration') {
+            pausedWasWaitingForEnd = false;
+            waitingForNextSend = true;
+            waitingForDurationEnd = true;
+            nextSendTime = endTime;
+            updateRuntimeUI();
+            countdownId = setInterval(() => {
+                if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) return;
+                updateRuntimeUI();
+            }, 500);
+            return;
+        }
+
+        const resumeDelay = Math.max(500, pausedRemainingDelayMs);
+        scheduleNext(task, token, tToken, resumeDelay);
+    }
+
+    function skipCurrentTask() {
+        if (!canSkipTask()) return;
+        finishCurrentTask(runToken, taskToken, { skipped: true });
+    }
+
+    function finishCurrentTask(token, tToken, { skipped = false } = {}) {
+        if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) return;
 
         taskToken++;
-        clearAllTimers();
-        completedTaskIndices.add(activeTaskIndex);
+        clearRunTimers();
+        waitingForNextSend = false;
+        waitingForDurationEnd = false;
 
-        const nextIndex = activeTaskIndex + 1;
-        if (nextIndex < state.tasks.length) {
+        if (!skipped && activeTaskIndex >= 0) {
+            completedTaskIndices.add(activeTaskIndex);
+        }
+
+        const nextIndex = findNextEnabledIndex(activeTaskIndex);
+        if (nextIndex !== -1) {
             const nextTask = state.tasks[nextIndex];
-            statusOverride = `Next: ${nextTask.name}...`;
+            inTransition = true;
+            pendingTransitionNextIndex = nextIndex;
+            pendingTransitionWillLoop = false;
+            statusOverride = skipped
+                ? `Skipped → ${nextTask.name}...`
+                : `Next: ${nextTask.name}...`;
             updateRuntimeUI();
             renderTaskList();
 
             transitionTimerId = setTimeout(() => {
-                if (!isRunning || token !== runToken) return;
+                if (!isRunning || isPaused || token !== runToken) return;
+                inTransition = false;
+                pendingTransitionNextIndex = -1;
                 startTaskAt(nextIndex, token);
             }, TASK_TRANSITION_GAP_MS);
-        } else {
-            stopRun('completed');
+            return;
         }
+
+        const enabledIndices = getEnabledTaskIndices();
+        if (state.options.loopQueue && enabledIndices.length > 0) {
+            loopCycle++;
+            completedTaskIndices.clear();
+            const firstIdx = enabledIndices[0];
+            const firstTask = state.tasks[firstIdx];
+            inTransition = true;
+            pendingTransitionNextIndex = firstIdx;
+            pendingTransitionWillLoop = true;
+            statusOverride = `Loop #${loopCycle}: ${firstTask.name}...`;
+            updateRuntimeUI();
+            renderTaskList();
+
+            transitionTimerId = setTimeout(() => {
+                if (!isRunning || isPaused || token !== runToken) return;
+                inTransition = false;
+                pendingTransitionNextIndex = -1;
+                pendingTransitionWillLoop = false;
+                startTaskAt(firstIdx, token);
+            }, TASK_TRANSITION_GAP_MS);
+            return;
+        }
+
+        stopRun('completed');
     }
 
-    function scheduleNext(task, token, tToken) {
-        if (!isRunning || token !== runToken || tToken !== taskToken) return;
+    function scheduleNext(task, token, tToken, overrideDelayMs = null) {
+        if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) return;
 
         if (task.repeatMode === 'count' && sentCount >= task.repeatCount) {
             finishCurrentTask(token, tToken);
@@ -351,36 +621,56 @@
 
         clearTimeout(timerId);
         clearInterval(countdownId);
+        timerId = null;
+        countdownId = null;
 
-        const baseMs = Number(task.intervalSec) * 1000;
-        const jitterMs = Math.floor(Math.random() * Number(task.randomDelaySec) * 1000);
-        const delay = baseMs + jitterMs;
+        let delay;
+        if (typeof overrideDelayMs === 'number' && Number.isFinite(overrideDelayMs)) {
+            delay = Math.max(500, overrideDelayMs);
+        } else {
+            const baseMs = Number(task.intervalSec) * 1000;
+            const jitterMs = Math.floor(Math.random() * Number(task.randomDelaySec) * 1000);
+            delay = baseMs + jitterMs;
+        }
 
         if (task.repeatMode === 'duration' && Date.now() + delay >= endTime) {
             nextSendTime = endTime;
+            waitingForNextSend = true;
+            waitingForDurationEnd = true;
             statusOverride = '';
             updateRuntimeUI();
             countdownId = setInterval(() => {
-                if (!isRunning || token !== runToken || tToken !== taskToken) return;
+                if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) return;
                 updateRuntimeUI();
             }, 500);
             return;
         }
 
         nextSendTime = Date.now() + delay;
+        waitingForNextSend = true;
+        waitingForDurationEnd = false;
         statusOverride = '';
         updateRuntimeUI();
         countdownId = setInterval(() => {
-            if (!isRunning || token !== runToken || tToken !== taskToken) return;
+            if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) return;
             updateRuntimeUI();
         }, 500);
 
         timerId = setTimeout(async () => {
-            if (!isRunning || token !== runToken || tToken !== taskToken) return;
+            if (!isRunning || isPaused || token !== runToken || tToken !== taskToken) return;
             clearInterval(countdownId);
             countdownId = null;
+            timerId = null;
+            waitingForNextSend = false;
+
+            if (!checkChannelLock()) return;
+
             sentCount++;
-            statusOverride = `Task ${activeTaskIndex + 1}/${state.tasks.length} • Sending...`;
+            const enabledIndices = getEnabledTaskIndices();
+            const pos = Math.max(1, enabledIndices.indexOf(activeTaskIndex) + 1);
+            statusOverride = state.options.loopQueue
+                ? `Loop #${loopCycle} • ${pos}/${enabledIndices.length} • Sending...`
+                : `Task ${pos}/${enabledIndices.length} • Sending...`;
             updateRuntimeUI();
 
             const ok = await runCycle(task, token, tToken);
@@ -391,14 +681,21 @@
     }
 
     async function startTaskAt(index, token) {
-        if (!isRunning || token !== runToken) return;
+        if (!isRunning || isPaused || token !== runToken) return;
         const task = state.tasks[index];
-        if (!task) {
-            stopRun('completed');
+        if (!task || task.enabled === false) {
+            const nextIdx = findNextEnabledIndex(index);
+            if (nextIdx !== -1) {
+                startTaskAt(nextIdx, token);
+            } else {
+                stopRun('completed');
+            }
             return;
         }
 
-        clearAllTimers();
+        if (!checkChannelLock()) return;
+
+        clearRunTimers();
         taskToken++;
         const tToken = taskToken;
 
@@ -407,6 +704,9 @@
         seqIndex = 0;
         endTime = 0;
         nextSendTime = 0;
+        waitingForNextSend = false;
+        waitingForDurationEnd = false;
+        inTransition = false;
 
         if (task.repeatMode === 'duration') {
             const durationMs = Number(task.repeatDurationMin) * 60 * 1000;
@@ -416,7 +716,11 @@
             }, durationMs);
         }
 
-        statusOverride = `Task ${index + 1}/${state.tasks.length} • Sending...`;
+        const enabledIndices = getEnabledTaskIndices();
+        const pos = Math.max(1, enabledIndices.indexOf(index) + 1);
+        statusOverride = state.options.loopQueue
+            ? `Loop #${loopCycle} • ${pos}/${enabledIndices.length} • Sending...`
+            : `Task ${pos}/${enabledIndices.length} • Sending...`;
         updateRuntimeUI();
         renderTaskList();
 
@@ -426,7 +730,7 @@
         }
     }
 
-    function validateTask(task, idx, total) {
+    function validateTask(task, idx) {
         const lines = getMessageList(task);
         if (lines.length === 0) {
             return `${task.name}: enter at least 1 message.`;
@@ -440,9 +744,11 @@
         if (!Number.isFinite(Number(task.randomDelaySec)) || Number(task.randomDelaySec) < 0) {
             return `${task.name}: random jitter cannot be negative.`;
         }
-        const isLast = idx === total - 1;
-        if (!isLast && task.repeatMode === 'endless') {
-            return `${task.name}: only the last task can use Continuous mode.`;
+        const lastEligible = getLastEligibleEndlessIndex(state.tasks, state.options.loopQueue);
+        if (idx !== lastEligible && task.repeatMode === 'endless') {
+            return state.options.loopQueue
+                ? `${task.name}: Continuous mode is disabled while Loop Queue is ON.`
+                : `${task.name}: only the last enabled task can use Continuous mode.`;
         }
         if (task.repeatMode === 'count' && (!Number.isFinite(Number(task.repeatCount)) || Number(task.repeatCount) < 1)) {
             return `${task.name}: repeat count must be at least 1.`;
@@ -454,14 +760,26 @@
     }
 
     function startRun() {
-        const committed = commitEditorChanges({ showSuccess: false });
+        const selectedIdx = getSelectedTaskIndex();
+        const selectedTask = state.tasks[selectedIdx];
+        const committed = commitEditorChanges({
+            showSuccess: false,
+            allowEmptyMessages: selectedTask && selectedTask.enabled === false
+        });
         if (!committed) {
             if (state.ui.viewMode !== 'full') setViewMode('full');
             return;
         }
 
-        for (let i = 0; i < state.tasks.length; i++) {
-            const err = validateTask(state.tasks[i], i, state.tasks.length);
+        const enabledIndices = getEnabledTaskIndices();
+        if (enabledIndices.length === 0) {
+            if (state.ui.viewMode !== 'full') setViewMode('full');
+            showNotice('No enabled tasks. Enable at least 1 task in the queue first.', 'error');
+            return;
+        }
+
+        for (const i of enabledIndices) {
+            const err = validateTask(state.tasks[i], i);
             if (err) {
                 selectedTaskId = state.tasks[i].id;
                 if (state.ui.viewMode !== 'full') setViewMode('full');
@@ -474,13 +792,19 @@
 
         hideNotice();
         isRunning = true;
+        isPaused = false;
+        loopCycle = 1;
         lastRunResult = 'running';
         completedTaskIndices.clear();
+        lockedChannelPath = location.pathname;
+        lockedChannelLabel = getCurrentChannelLabel();
+
         runToken++;
         const token = runToken;
 
+        startChannelWatch();
         syncEditorLockState();
-        startTaskAt(0, token);
+        startTaskAt(enabledIndices[0], token);
     }
 
     function toggleRun() {
@@ -488,6 +812,15 @@
             stopRun('idle');
         } else {
             startRun();
+        }
+    }
+
+    function togglePause() {
+        if (!isRunning) return;
+        if (isPaused) {
+            resumeRun();
+        } else {
+            pauseRun('manual');
         }
     }
 
@@ -509,7 +842,7 @@
                 box-sizing: border-box;
             }
             #ac-root .ac-window {
-                width: 326px;
+                width: 348px;
                 background: #0f1624;
                 border: 1px solid rgba(148, 163, 184, 0.18);
                 border-radius: 12px;
@@ -520,7 +853,7 @@
                 transition: width 0.16s ease;
             }
             #ac-root.ac-minimized .ac-window {
-                width: 268px;
+                width: 300px;
             }
             #ac-root.ac-hidden .ac-window {
                 display: none;
@@ -604,6 +937,10 @@
                 box-shadow: 0 0 8px rgba(34, 197, 94, 0.85);
                 animation: ac-pulse 1.5s infinite;
             }
+            #ac-root .ac-live-dot.paused {
+                background: #f59e0b;
+                box-shadow: 0 0 8px rgba(245, 158, 11, 0.75);
+            }
             #ac-root .ac-live-dot.completed {
                 background: #38bdf8;
             }
@@ -643,30 +980,63 @@
                 text-overflow: ellipsis;
                 margin-top: 1px;
             }
-            #ac-root .ac-btn-run {
-                padding: 6px 12px;
+            #ac-root .ac-run-controls {
+                display: flex;
+                align-items: center;
+                gap: 5px;
+                flex-shrink: 0;
+            }
+            #ac-root .ac-btn-ctrl {
+                padding: 6px 10px;
                 border-radius: 7px;
                 border: none;
-                font-size: 11.5px;
+                font-size: 11px;
                 font-weight: 700;
                 color: #fff;
                 cursor: pointer;
-                background: #16a34a;
                 flex-shrink: 0;
-                transition: background 0.15s ease, transform 0.1s ease;
+                transition: background 0.15s ease, opacity 0.15s ease;
+            }
+            #ac-root .ac-btn-ctrl:disabled {
+                opacity: 0.4;
+                cursor: not-allowed;
+            }
+            #ac-root .ac-btn-run {
+                background: #16a34a;
+                padding: 6px 12px;
             }
             #ac-root .ac-btn-run:hover {
                 background: #15803d;
             }
             #ac-root .ac-btn-run.running {
                 background: #dc2626;
+                padding: 6px 10px;
             }
             #ac-root .ac-btn-run.running:hover {
                 background: #b91c1c;
             }
+            #ac-root .ac-btn-pause {
+                background: #d97706;
+            }
+            #ac-root .ac-btn-pause:hover {
+                background: #b45309;
+            }
+            #ac-root .ac-btn-pause.paused {
+                background: #16a34a;
+            }
+            #ac-root .ac-btn-pause.paused:hover {
+                background: #15803d;
+            }
+            #ac-root .ac-btn-skip {
+                background: #334155;
+                color: #e2e8f0;
+            }
+            #ac-root .ac-btn-skip:hover:not(:disabled) {
+                background: #475569;
+            }
             #ac-root .ac-body {
                 padding: 10px 12px 12px;
-                max-height: 72vh;
+                max-height: 74vh;
                 overflow-y: auto;
                 display: flex;
                 flex-direction: column;
@@ -683,6 +1053,50 @@
             #ac-root .ac-task-list::-webkit-scrollbar-thumb {
                 background: rgba(148, 163, 184, 0.25);
                 border-radius: 999px;
+            }
+            #ac-root .ac-options-bar {
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                gap: 6px;
+            }
+            #ac-root .ac-toggle-pill {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 6px;
+                padding: 5px 8px;
+                border-radius: 7px;
+                border: 1px solid rgba(148, 163, 184, 0.16);
+                background: #131c2e;
+                color: #94a3b8;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+            }
+            #ac-root .ac-toggle-pill:hover:not(:disabled) {
+                border-color: rgba(148, 163, 184, 0.32);
+            }
+            #ac-root .ac-toggle-pill.active {
+                background: rgba(99, 102, 241, 0.16);
+                border-color: rgba(99, 102, 241, 0.5);
+                color: #c7d2fe;
+            }
+            #ac-root .ac-toggle-pill.lock-active {
+                background: rgba(16, 185, 129, 0.14);
+                border-color: rgba(16, 185, 129, 0.45);
+                color: #6ee7b7;
+            }
+            #ac-root .ac-toggle-pill:disabled {
+                opacity: 0.48;
+                cursor: not-allowed;
+            }
+            #ac-root .ac-pill-state {
+                font-size: 9.5px;
+                font-weight: 700;
+                padding: 1px 5px;
+                border-radius: 999px;
+                background: rgba(15, 23, 42, 0.55);
             }
             #ac-root .ac-section-head {
                 display: flex;
@@ -719,19 +1133,19 @@
                 display: flex;
                 flex-direction: column;
                 gap: 5px;
-                max-height: 142px;
+                max-height: 150px;
                 overflow-y: auto;
             }
             #ac-root .ac-task-item {
                 display: flex;
                 align-items: center;
-                gap: 7px;
-                padding: 6px 8px;
+                gap: 6px;
+                padding: 6px 7px;
                 border-radius: 8px;
                 background: #141d2f;
                 border: 1px solid rgba(148, 163, 184, 0.12);
                 cursor: pointer;
-                transition: border-color 0.12s ease, background 0.12s ease;
+                transition: border-color 0.12s ease, background 0.12s ease, opacity 0.12s ease;
             }
             #ac-root .ac-task-item:hover {
                 border-color: rgba(148, 163, 184, 0.28);
@@ -744,13 +1158,35 @@
                 border-color: #22c55e;
                 background: rgba(22, 163, 74, 0.13);
             }
+            #ac-root .ac-task-item.paused-run {
+                border-color: #f59e0b;
+                background: rgba(245, 158, 11, 0.13);
+            }
+            #ac-root .ac-task-item.disabled-task {
+                opacity: 0.5;
+            }
+            #ac-root .ac-task-item.disabled-task .ac-task-name {
+                text-decoration: line-through;
+                color: #94a3b8;
+            }
+            #ac-root .ac-task-check {
+                width: 14px;
+                height: 14px;
+                margin: 0;
+                accent-color: #6366f1;
+                cursor: pointer;
+                flex-shrink: 0;
+            }
+            #ac-root .ac-task-check:disabled {
+                cursor: not-allowed;
+            }
             #ac-root .ac-task-idx {
-                width: 19px;
-                height: 19px;
+                width: 18px;
+                height: 18px;
                 border-radius: 5px;
                 background: #0b111e;
                 color: #94a3b8;
-                font-size: 10.5px;
+                font-size: 10px;
                 font-weight: 700;
                 display: inline-flex;
                 align-items: center;
@@ -759,6 +1195,10 @@
             }
             #ac-root .ac-task-item.active-run .ac-task-idx {
                 background: #16a34a;
+                color: #fff;
+            }
+            #ac-root .ac-task-item.paused-run .ac-task-idx {
+                background: #d97706;
                 color: #fff;
             }
             #ac-root .ac-task-item.done-run .ac-task-idx {
@@ -793,12 +1233,12 @@
             #ac-root .ac-task-actions {
                 display: flex;
                 align-items: center;
-                gap: 2px;
+                gap: 1px;
                 flex-shrink: 0;
             }
             #ac-root .ac-icon-btn {
-                width: 20px;
-                height: 20px;
+                width: 19px;
+                height: 19px;
                 border-radius: 5px;
                 border: none;
                 background: transparent;
@@ -964,7 +1404,7 @@
     root.id = 'ac-root';
     root.innerHTML = `
         <div class="ac-window">
-            <div class="ac-titlebar" id="ac-drag-handle" title="Drag to move">
+            <div class="ac-titlebar" id="ac-drag-handle" title="Hold left-click to drag">
                 <div class="ac-lights">
                     <button type="button" class="ac-dot-btn ac-dot-red" id="ac-btn-hide" title="Hide to mini button">&times;</button>
                     <button type="button" class="ac-dot-btn ac-dot-yellow" id="ac-btn-min" title="Minimize to compact bar">&minus;</button>
@@ -981,10 +1421,25 @@
                     <div class="ac-status-main" id="ac-status-main">Idle</div>
                     <div class="ac-status-sub" id="ac-status-sub">1 task ready</div>
                 </div>
-                <button type="button" class="ac-btn-run" id="ac-btn-run">Start</button>
+                <div class="ac-run-controls">
+                    <button type="button" class="ac-btn-ctrl ac-btn-pause" id="ac-btn-pause" style="display:none;" title="Pause / Resume">Pause</button>
+                    <button type="button" class="ac-btn-ctrl ac-btn-skip" id="ac-btn-skip" style="display:none;" title="Skip to next task">Skip</button>
+                    <button type="button" class="ac-btn-ctrl ac-btn-run" id="ac-btn-run">Start</button>
+                </div>
             </div>
 
             <div class="ac-body">
+                <div class="ac-options-bar">
+                    <button type="button" class="ac-toggle-pill" id="ac-opt-loop" title="Repeat all enabled tasks from start after the last task finishes">
+                        <span>↻ Loop Queue</span>
+                        <span class="ac-pill-state" id="ac-opt-loop-state">OFF</span>
+                    </button>
+                    <button type="button" class="ac-toggle-pill" id="ac-opt-lock" title="Auto-pause if you switch to a different Discord channel">
+                        <span>🔒 Channel Lock</span>
+                        <span class="ac-pill-state" id="ac-opt-lock-state">ON</span>
+                    </button>
+                </div>
+
                 <div>
                     <div class="ac-section-head">
                         <span class="ac-section-label" id="ac-task-count-label">Task Queue (1)</span>
@@ -1063,7 +1518,7 @@
             </div>
         </div>
 
-        <div class="ac-launcher" id="ac-launcher" title="Click to open Auto Chat (drag to move)">
+        <div class="ac-launcher" id="ac-launcher" title="Click to open Auto Chat (hold left-click to drag)">
             <span class="ac-launcher-dots">
                 <span style="background:#ff5f56;"></span>
                 <span style="background:#ffbd2e;"></span>
@@ -1088,6 +1543,12 @@
     const statusMain = root.querySelector('#ac-status-main');
     const statusSub = root.querySelector('#ac-status-sub');
     const runBtn = root.querySelector('#ac-btn-run');
+    const pauseBtn = root.querySelector('#ac-btn-pause');
+    const skipBtn = root.querySelector('#ac-btn-skip');
+    const optLoopBtn = root.querySelector('#ac-opt-loop');
+    const optLoopState = root.querySelector('#ac-opt-loop-state');
+    const optLockBtn = root.querySelector('#ac-opt-lock');
+    const optLockState = root.querySelector('#ac-opt-lock-state');
     const taskCountLabel = root.querySelector('#ac-task-count-label');
     const addTaskBtn = root.querySelector('#ac-btn-add');
     const taskListEl = root.querySelector('#ac-task-list');
@@ -1138,7 +1599,7 @@
         noticeEl.textContent = '';
     }
 
-    // === POSITIONING & DRAG ===
+    // === POSITIONING & DRAG (LEFT MOUSE HOLD) ===
     function clampPosition(left, top) {
         const rect = root.getBoundingClientRect();
         const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - rect.width - VIEWPORT_MARGIN);
@@ -1285,6 +1746,53 @@
         setViewMode('full');
     });
 
+    // === QUICK OPTIONS ===
+    function syncOptionsUI() {
+        optLoopBtn.classList.toggle('active', state.options.loopQueue);
+        optLoopState.textContent = state.options.loopQueue ? 'ON' : 'OFF';
+        optLoopBtn.disabled = isRunning;
+
+        optLockBtn.classList.toggle('lock-active', state.options.channelLock);
+        optLockState.textContent = state.options.channelLock ? 'ON' : 'OFF';
+        // Allow toggling Channel Lock while paused so user can consciously unlock if needed
+        optLockBtn.disabled = isRunning && !isPaused;
+    }
+
+    optLoopBtn.addEventListener('click', () => {
+        if (isRunning) return;
+        commitEditorChanges({ showSuccess: false, allowEmptyMessages: true });
+        state.options.loopQueue = !state.options.loopQueue;
+
+        const { tasks, convertedNames } = normalizeTasks(state.tasks, state.options.loopQueue);
+        state.tasks = tasks;
+        saveState();
+
+        syncOptionsUI();
+        renderTaskList();
+        syncEditorFromSelectedTask();
+        updateRuntimeUI();
+
+        if (convertedNames.length > 0) {
+            showNotice(`${convertedNames.join(', ')} switched to Duration (Loop Queue requires finite tasks).`, 'info', 4500);
+        } else {
+            hideNotice();
+        }
+    });
+
+    optLockBtn.addEventListener('click', () => {
+        if (isRunning && !isPaused) return;
+        state.options.channelLock = !state.options.channelLock;
+        saveState();
+        syncOptionsUI();
+        if (isPaused) {
+            if (state.options.channelLock) {
+                showNotice(`Channel Lock enabled (${lockedChannelLabel || getCurrentChannelLabel()}).`, 'info', 3000);
+            } else {
+                showNotice('Channel Lock disabled. Resume will send in the currently open channel.', 'info', 3500);
+            }
+        }
+    });
+
     // === TASK SELECTION & EDITOR ===
     function getSelectedTaskIndex() {
         const idx = state.tasks.findIndex(t => t.id === selectedTaskId);
@@ -1309,15 +1817,24 @@
     function syncEditorFromSelectedTask() {
         const idx = getSelectedTaskIndex();
         const task = state.tasks[idx];
-        const isLast = idx === state.tasks.length - 1;
+        const lastEligible = getLastEligibleEndlessIndex(state.tasks, state.options.loopQueue);
+        const allowEndless = !state.options.loopQueue && idx === lastEligible;
 
         editorTitle.textContent = `Edit ${task.name}`;
-        editorRole.textContent = isLast
-            ? 'Last task (Continuous allowed)'
-            : `Step ${idx + 1} of ${state.tasks.length} (Fixed/Duration only)`;
+        if (state.options.loopQueue) {
+            editorRole.textContent = 'Loop ON (Fixed/Duration only)';
+        } else if (task.enabled === false) {
+            editorRole.textContent = 'Disabled (skipped in queue)';
+        } else if (allowEndless) {
+            editorRole.textContent = 'Last enabled (Continuous allowed)';
+        } else {
+            editorRole.textContent = `Step ${idx + 1} of ${state.tasks.length} (Fixed/Duration only)`;
+        }
 
-        endlessOption.disabled = !isLast;
-        endlessOption.textContent = isLast ? 'Continuous' : 'Continuous (Last only)';
+        endlessOption.disabled = !allowEndless;
+        endlessOption.textContent = allowEndless
+            ? 'Continuous'
+            : (state.options.loopQueue ? 'Continuous (Loop OFF only)' : 'Continuous (Last only)');
 
         taskNameInput.value = task.name;
         msgInput.value = task.messagesText;
@@ -1325,7 +1842,7 @@
         batchGapInput.value = task.batchGapSec;
         cdInput.value = task.intervalSec;
         randInput.value = task.randomDelaySec;
-        modeSelect.value = (!isLast && task.repeatMode === 'endless') ? 'duration' : task.repeatMode;
+        modeSelect.value = (!allowEndless && task.repeatMode === 'endless') ? 'duration' : task.repeatMode;
         countInput.value = task.repeatCount;
         durInput.value = task.repeatDurationMin;
 
@@ -1338,6 +1855,7 @@
             el.disabled = isRunning;
         });
         addTaskBtn.disabled = isRunning;
+        syncOptionsUI();
         if (isRunning) {
             saveBtn.textContent = 'Stop to Edit Tasks';
         } else {
@@ -1348,7 +1866,8 @@
     function commitEditorChanges({ showSuccess = true, allowEmptyMessages = false } = {}) {
         const idx = getSelectedTaskIndex();
         const task = state.tasks[idx];
-        const isLast = idx === state.tasks.length - 1;
+        const lastEligible = getLastEligibleEndlessIndex(state.tasks, state.options.loopQueue);
+        const allowEndless = !state.options.loopQueue && idx === lastEligible;
 
         const name = taskNameInput.value.trim() || `Task ${idx + 1}`;
         const messagesText = msgInput.value;
@@ -1360,7 +1879,7 @@
         const repeatCount = parseInt(countInput.value, 10);
         const repeatDurationMin = parseFloat(durInput.value);
 
-        if (!isLast && repeatMode === 'endless') {
+        if (!allowEndless && repeatMode === 'endless') {
             repeatMode = 'duration';
         }
 
@@ -1378,13 +1897,12 @@
         };
 
         if (!allowEmptyMessages) {
-            const err = validateTask(candidate, idx, state.tasks.length);
+            const err = validateTask(candidate, idx);
             if (err) {
                 showNotice(err, 'error');
                 return false;
             }
         } else {
-            // Soft commit when switching tasks so draft text is never lost
             candidate.batchGapSec = Number.isFinite(batchGapSec) && batchGapSec >= 0.5 ? batchGapSec : 1.5;
             candidate.intervalSec = Number.isFinite(intervalSec) && intervalSec >= 1 ? intervalSec : 30;
             candidate.randomDelaySec = Number.isFinite(randomDelaySec) && randomDelaySec >= 0 ? randomDelaySec : 0;
@@ -1408,19 +1926,36 @@
     }
 
     function renderTaskList() {
-        taskCountLabel.textContent = `Task Queue (${state.tasks.length})`;
+        const enabledCount = getEnabledTaskIndices().length;
+        taskCountLabel.textContent = `Task Queue (${enabledCount}/${state.tasks.length} active)`;
         taskListEl.innerHTML = '';
 
         state.tasks.forEach((task, idx) => {
             const item = document.createElement('div');
             const isSelected = task.id === selectedTaskId;
-            const isActiveRun = isRunning && idx === activeTaskIndex;
+            const isActiveRun = isRunning && !isPaused && idx === activeTaskIndex;
+            const isPausedRun = isRunning && isPaused && idx === activeTaskIndex;
             const isDoneRun = completedTaskIndices.has(idx);
+            const isDisabledTask = task.enabled === false;
 
             item.className = 'ac-task-item'
                 + (isSelected ? ' selected' : '')
                 + (isActiveRun ? ' active-run' : '')
-                + (isDoneRun ? ' done-run' : '');
+                + (isPausedRun ? ' paused-run' : '')
+                + (isDoneRun ? ' done-run' : '')
+                + (isDisabledTask ? ' disabled-task' : '');
+
+            const check = document.createElement('input');
+            check.type = 'checkbox';
+            check.className = 'ac-task-check';
+            check.checked = !isDisabledTask;
+            check.disabled = isRunning;
+            check.title = isDisabledTask ? 'Enable task' : 'Disable task';
+            check.addEventListener('click', (e) => e.stopPropagation());
+            check.addEventListener('change', (e) => {
+                e.stopPropagation();
+                toggleTaskEnabled(idx, check.checked);
+            });
 
             const idxBadge = document.createElement('span');
             idxBadge.className = 'ac-task-idx';
@@ -1439,6 +1974,17 @@
 
             const actions = document.createElement('div');
             actions.className = 'ac-task-actions';
+
+            const dupBtn = document.createElement('button');
+            dupBtn.type = 'button';
+            dupBtn.className = 'ac-icon-btn';
+            dupBtn.textContent = '⧉';
+            dupBtn.title = 'Duplicate task';
+            dupBtn.disabled = isRunning;
+            dupBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                duplicateTask(idx);
+            });
 
             const upBtn = document.createElement('button');
             upBtn.type = 'button';
@@ -1473,10 +2019,12 @@
                 deleteTask(idx);
             });
 
+            actions.appendChild(dupBtn);
             actions.appendChild(upBtn);
             actions.appendChild(downBtn);
             actions.appendChild(delBtn);
 
+            item.appendChild(check);
             item.appendChild(idxBadge);
             item.appendChild(meta);
             item.appendChild(pill);
@@ -1497,6 +2045,22 @@
         });
     }
 
+    function applyNormalizedTaskMutation(convertedNames) {
+        saveState();
+        renderTaskList();
+        syncEditorFromSelectedTask();
+        updateRuntimeUI();
+
+        if (convertedNames.length > 0) {
+            const reason = state.options.loopQueue
+                ? 'Loop Queue requires finite tasks'
+                : 'only the last enabled task can be Continuous';
+            showNotice(`${convertedNames.join(', ')} switched to Duration (${reason}).`, 'info', 4500);
+        } else {
+            hideNotice();
+        }
+    }
+
     function addTask() {
         if (isRunning) return;
         commitEditorChanges({ showSuccess: false, allowEmptyMessages: true });
@@ -1504,25 +2068,49 @@
         const nextNum = state.tasks.length + 1;
         const newTask = createTask({
             name: `Task ${nextNum}`,
+            enabled: true,
             repeatMode: 'duration',
             repeatDurationMin: 5
         }, state.tasks.length);
 
         state.tasks.push(newTask);
-        const { tasks, convertedNames } = normalizeTasks(state.tasks);
+        const { tasks, convertedNames } = normalizeTasks(state.tasks, state.options.loopQueue);
         state.tasks = tasks;
         selectedTaskId = newTask.id;
-        saveState();
+        applyNormalizedTaskMutation(convertedNames);
+    }
 
-        renderTaskList();
-        syncEditorFromSelectedTask();
-        updateRuntimeUI();
+    function duplicateTask(idx) {
+        if (isRunning) return;
+        commitEditorChanges({ showSuccess: false, allowEmptyMessages: true });
 
-        if (convertedNames.length > 0) {
-            showNotice(`${convertedNames.join(', ')} switched to Duration (only the last task can be Continuous).`, 'info', 4500);
-        } else {
-            hideNotice();
-        }
+        const source = state.tasks[idx];
+        if (!source) return;
+
+        const baseName = source.name.replace(/\s*\(Copy\)$/i, '').trim() || `Task ${idx + 1}`;
+        const copyName = `${baseName} (Copy)`.slice(0, 40);
+        const cloned = createTask({
+            ...source,
+            id: undefined,
+            name: copyName
+        }, idx + 1);
+
+        state.tasks.splice(idx + 1, 0, cloned);
+        const { tasks, convertedNames } = normalizeTasks(state.tasks, state.options.loopQueue);
+        state.tasks = tasks;
+        selectedTaskId = cloned.id;
+        applyNormalizedTaskMutation(convertedNames);
+    }
+
+    function toggleTaskEnabled(idx, enabled) {
+        if (isRunning) return;
+        commitEditorChanges({ showSuccess: false, allowEmptyMessages: true });
+        if (!state.tasks[idx]) return;
+
+        state.tasks[idx].enabled = Boolean(enabled);
+        const { tasks, convertedNames } = normalizeTasks(state.tasks, state.options.loopQueue);
+        state.tasks = tasks;
+        applyNormalizedTaskMutation(convertedNames);
     }
 
     function moveTask(fromIdx, toIdx) {
@@ -1533,16 +2121,9 @@
         const [moved] = state.tasks.splice(fromIdx, 1);
         state.tasks.splice(toIdx, 0, moved);
 
-        const { tasks, convertedNames } = normalizeTasks(state.tasks);
+        const { tasks, convertedNames } = normalizeTasks(state.tasks, state.options.loopQueue);
         state.tasks = tasks;
-        saveState();
-
-        renderTaskList();
-        syncEditorFromSelectedTask();
-
-        if (convertedNames.length > 0) {
-            showNotice(`${convertedNames.join(', ')} switched to Duration (only the last task can be Continuous).`, 'info', 4500);
-        }
+        applyNormalizedTaskMutation(convertedNames);
     }
 
     function deleteTask(idx) {
@@ -1550,17 +2131,13 @@
         commitEditorChanges({ showSuccess: false, allowEmptyMessages: true });
 
         const removed = state.tasks.splice(idx, 1)[0];
-        const { tasks } = normalizeTasks(state.tasks);
+        const { tasks, convertedNames } = normalizeTasks(state.tasks, state.options.loopQueue);
         state.tasks = tasks;
         if (removed && removed.id === selectedTaskId) {
             const nextSel = state.tasks[Math.min(idx, state.tasks.length - 1)];
             selectedTaskId = nextSel.id;
         }
-        saveState();
-        hideNotice();
-        renderTaskList();
-        syncEditorFromSelectedTask();
-        updateRuntimeUI();
+        applyNormalizedTaskMutation(convertedNames);
     }
 
     // === RUNTIME STATUS UI ===
@@ -1568,50 +2145,81 @@
         runBtn.textContent = isRunning ? 'Stop' : 'Start';
         runBtn.classList.toggle('running', isRunning);
 
-        const dotClass = isRunning ? 'running' : (lastRunResult === 'completed' ? 'completed' : '');
+        pauseBtn.style.display = isRunning ? 'inline-block' : 'none';
+        pauseBtn.textContent = isPaused ? 'Resume' : 'Pause';
+        pauseBtn.classList.toggle('paused', isPaused);
+
+        skipBtn.style.display = (isRunning && !isPaused) ? 'inline-block' : 'none';
+        skipBtn.disabled = !canSkipTask();
+
+        const dotClass = isRunning
+            ? (isPaused ? 'paused' : 'running')
+            : (lastRunResult === 'completed' ? 'completed' : '');
         liveDot.className = `ac-live-dot ${dotClass}`.trim();
         launcherDot.className = `ac-live-dot ${dotClass}`.trim();
 
+        const enabledIndices = getEnabledTaskIndices();
+        const enabledTotal = enabledIndices.length;
+
         if (!isRunning) {
-            const count = state.tasks.length;
             if (lastRunResult === 'completed') {
                 statusMain.textContent = 'Completed';
-                statusSub.textContent = `Finished ${count} task${count > 1 ? 's' : ''}`;
+                statusSub.textContent = `Finished ${enabledTotal} task${enabledTotal > 1 ? 's' : ''}`;
                 launcherText.textContent = 'Auto Chat';
             } else {
                 statusMain.textContent = 'Idle';
-                statusSub.textContent = `${count} task${count > 1 ? 's' : ''} queued`;
+                statusSub.textContent = `${enabledTotal} active task${enabledTotal !== 1 ? 's' : ''}`
+                    + (state.options.loopQueue ? ' • Loop' : '');
                 launcherText.textContent = 'Auto Chat';
             }
             return;
         }
 
         const task = state.tasks[activeTaskIndex];
-        const total = state.tasks.length;
+        const pos = Math.max(1, enabledIndices.indexOf(activeTaskIndex) + 1);
+        const prefix = state.options.loopQueue
+            ? `Loop #${loopCycle} • ${pos}/${enabledTotal}`
+            : `Task ${pos}/${enabledTotal}`;
+
+        if (isPaused) {
+            statusMain.textContent = `Paused • ${task ? task.name : ''}`;
+            const frozenSec = Math.ceil(pausedRemainingDelayMs / 1000);
+            if (!task) {
+                statusSub.textContent = 'Paused';
+            } else if (task.repeatMode === 'count') {
+                statusSub.textContent = `${sentCount}/${task.repeatCount} sent • Next ${frozenSec}s`;
+            } else if (task.repeatMode === 'duration') {
+                statusSub.textContent = `${sentCount} sent • ${formatMMSS(pausedRemainingDurMs)} left`;
+            } else {
+                statusSub.textContent = `${sentCount} sent • Continuous`;
+            }
+            launcherText.textContent = `Paused • T${pos}/${enabledTotal}`;
+            return;
+        }
 
         if (statusOverride) {
             statusMain.textContent = statusOverride;
             statusSub.textContent = task ? task.name : '';
-            launcherText.textContent = `T${Math.max(1, activeTaskIndex + 1)}/${total} • ...`;
+            launcherText.textContent = `T${pos}/${enabledTotal} • ...`;
             return;
         }
 
         const remaining = Math.max(0, Math.ceil((nextSendTime - Date.now()) / 1000));
-        statusMain.textContent = `Task ${activeTaskIndex + 1}/${total} • ${task ? task.name : ''}`;
+        statusMain.textContent = `${prefix} • ${task ? task.name : ''}`;
 
         if (!task) {
             statusSub.textContent = `Next in ${remaining}s`;
-            launcherText.textContent = `T${activeTaskIndex + 1}/${total} • ${remaining}s`;
+            launcherText.textContent = `T${pos}/${enabledTotal} • ${remaining}s`;
         } else if (task.repeatMode === 'count') {
             statusSub.textContent = `Next ${remaining}s • ${sentCount}/${task.repeatCount} sent`;
-            launcherText.textContent = `T${activeTaskIndex + 1}/${total} • ${remaining}s`;
+            launcherText.textContent = `T${pos}/${enabledTotal} • ${remaining}s`;
         } else if (task.repeatMode === 'duration') {
             const remDur = formatMMSS(endTime - Date.now());
-            statusSub.textContent = `Next ${remaining}s • ${remDur} left`;
-            launcherText.textContent = `T${activeTaskIndex + 1}/${total} • ${remDur}`;
+            statusSub.textContent = `Next ${remaining}s • ${sentCount} sent • ${remDur} left`;
+            launcherText.textContent = `T${pos}/${enabledTotal} • ${remDur}`;
         } else {
-            statusSub.textContent = `Next ${remaining}s • Continuous`;
-            launcherText.textContent = `T${activeTaskIndex + 1}/${total} • ${remaining}s`;
+            statusSub.textContent = `Next ${remaining}s • ${sentCount} sent • Continuous`;
+            launcherText.textContent = `T${pos}/${enabledTotal} • ${remaining}s`;
         }
     }
 
@@ -1624,10 +2232,13 @@
         commitEditorChanges({ showSuccess: true });
     });
     runBtn.addEventListener('click', toggleRun);
+    pauseBtn.addEventListener('click', togglePause);
+    skipBtn.addEventListener('click', skipCurrentTask);
 
     // === INITIAL RENDER ===
     root.classList.toggle('ac-minimized', state.ui.viewMode === 'minimized');
     root.classList.toggle('ac-hidden', state.ui.viewMode === 'hidden');
+    syncOptionsUI();
     renderTaskList();
     syncEditorFromSelectedTask();
     updateRuntimeUI();
