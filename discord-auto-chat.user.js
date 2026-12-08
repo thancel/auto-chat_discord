@@ -533,11 +533,13 @@
                 display: flex;
                 align-items: center;
                 justify-content: space-between;
-                cursor: grab;
+                cursor: default;
                 touch-action: none;
             }
-            #ac-root .ac-titlebar.ac-dragging {
-                cursor: grabbing;
+            #ac-root .ac-titlebar.ac-dragging,
+            body.ac-is-dragging,
+            body.ac-is-dragging * {
+                cursor: grabbing !important;
             }
             #ac-root .ac-lights {
                 display: flex;
@@ -929,7 +931,7 @@
                 border: 1px solid rgba(148, 163, 184, 0.24);
                 border-radius: 999px;
                 box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
-                cursor: grab;
+                cursor: default;
                 touch-action: none;
             }
             #ac-root.ac-hidden .ac-launcher {
@@ -1174,32 +1176,38 @@
     function attachDragBehavior(handleEl, { onClickWithoutDrag = null } = {}) {
         let dragging = false;
         let moved = false;
-        let pointerId = null;
         let startX = 0;
         let startY = 0;
         let originLeft = 0;
         let originTop = 0;
 
-        handleEl.addEventListener('pointerdown', (e) => {
-            if (e.button !== 0) return;
-            if (e.target.closest('button')) return;
+        function endDrag(allowClick = true) {
+            if (!dragging) return;
+            dragging = false;
+            handleEl.classList.remove('ac-dragging');
+            document.body.classList.remove('ac-is-dragging');
+            window.removeEventListener('mousemove', onMouseMove, true);
+            window.removeEventListener('mouseup', onMouseUp, true);
+            window.removeEventListener('blur', onWindowBlur);
 
-            dragging = true;
-            moved = false;
-            pointerId = e.pointerId;
-            startX = e.clientX;
-            startY = e.clientY;
-            const rect = root.getBoundingClientRect();
-            originLeft = rect.left;
-            originTop = rect.top;
+            if (moved) {
+                const rect = root.getBoundingClientRect();
+                applyPosition(rect.left, rect.top, true);
+            } else if (allowClick && typeof onClickWithoutDrag === 'function') {
+                onClickWithoutDrag();
+            }
+        }
 
-            handleEl.classList.add('ac-dragging');
-            try { handleEl.setPointerCapture(pointerId); } catch {}
-            e.preventDefault();
-        });
+        function onWindowBlur() {
+            endDrag(false);
+        }
 
-        handleEl.addEventListener('pointermove', (e) => {
-            if (!dragging || e.pointerId !== pointerId) return;
+        function onMouseMove(e) {
+            if (!dragging) return;
+            if ((e.buttons & 1) !== 1) {
+                endDrag(false);
+                return;
+            }
             const dx = e.clientX - startX;
             const dy = e.clientY - startY;
             if (!moved && Math.hypot(dx, dy) > 4) {
@@ -1208,24 +1216,35 @@
             if (moved) {
                 applyPosition(originLeft + dx, originTop + dy, false);
             }
-        });
+        }
 
-        function endDrag(e) {
-            if (!dragging || e.pointerId !== pointerId) return;
-            dragging = false;
-            handleEl.classList.remove('ac-dragging');
-            try { handleEl.releasePointerCapture(pointerId); } catch {}
-
-            if (moved) {
-                const rect = root.getBoundingClientRect();
-                applyPosition(rect.left, rect.top, true);
-            } else if (typeof onClickWithoutDrag === 'function') {
-                onClickWithoutDrag();
+        function onMouseUp(e) {
+            if (e.button === 0 || (e.buttons & 1) !== 1) {
+                endDrag(true);
             }
         }
 
-        handleEl.addEventListener('pointerup', endDrag);
-        handleEl.addEventListener('pointercancel', endDrag);
+        handleEl.addEventListener('dragstart', (e) => e.preventDefault());
+
+        handleEl.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            if (e.target.closest('button')) return;
+
+            dragging = true;
+            moved = false;
+            startX = e.clientX;
+            startY = e.clientY;
+            const rect = root.getBoundingClientRect();
+            originLeft = rect.left;
+            originTop = rect.top;
+
+            handleEl.classList.add('ac-dragging');
+            document.body.classList.add('ac-is-dragging');
+            window.addEventListener('mousemove', onMouseMove, true);
+            window.addEventListener('mouseup', onMouseUp, true);
+            window.addEventListener('blur', onWindowBlur);
+            e.preventDefault();
+        });
     }
 
     attachDragBehavior(dragHandle);
